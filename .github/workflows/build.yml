@@ -1,1 +1,46 @@
 
+name: Build MissAV zh APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract source project
+        run: |
+          unzip -q MissAV-zh-GitHub-Actions.zip -d extracted
+          test -f extracted/MissAV-zh/gradlew
+          test -d extracted/MissAV-zh/src/all/missavzh
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build APK
+        working-directory: extracted/MissAV-zh
+        run: |
+          chmod +x ./gradlew
+          ./gradlew :src:all:missavzh:assembleRelease --no-daemon --stacktrace
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: MissAV-zh-APK
+          path: extracted/MissAV-zh/src/all/missavzh/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+          retention-days: 14
