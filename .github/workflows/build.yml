@@ -1,4 +1,3 @@
-
 name: Build and Publish MissAV Zh APK
 
 on:
@@ -13,9 +12,11 @@ jobs:
     timeout-minutes: 60
 
     steps:
+      # 1. Checkout source repository
       - name: Checkout source repository
         uses: actions/checkout@v4
 
+      # 2. Extract MissAV-zh project
       - name: Extract MissAV-zh project
         run: |
           unzip -q MissAV-zh-GitHub-Actions.zip -d extracted
@@ -24,35 +25,65 @@ jobs:
           test -f extracted/MissAV-zh/.github/scripts/publish-repo.py
           test -f extracted/MissAV-zh/.github/scripts/index_pb2.py
 
+      # 3. NEW: Inspect source Android manifests
+      - name: Inspect extension source manifests
+        working-directory: extracted/MissAV-zh
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "========== ANDROID MANIFEST FILES =========="
+
+          find src/all/missavzh \
+            -type f -name 'AndroidManifest.xml' \
+            -print -exec sed -n '1,240p' {} \;
+
+          echo ""
+          echo "========== MODULE GRADLE CONFIG =========="
+
+          for f in src/all/missavzh/build.gradle src/all/missavzh/build.gradle.kts; do
+            if [ -f "$f" ]; then
+              echo "FILE: $f"
+              sed -n '1,240p' "$f"
+            fi
+          done
+
+          echo "========== INSPECTION COMPLETED =========="
+
+      # 4. Set up JDK 21
       - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '21'
 
+      # 5. Set up Gradle
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      # 6. Prepare stable signing key
       - name: Prepare stable signing key
         working-directory: extracted/MissAV-zh
         env:
           SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
         run: |
-          set -euo pipefail
           test -n "$SIGNING_KEY" || {
             echo "Missing SIGNING_KEY secret"
             exit 1
           }
+
           printf '%s' "$SIGNING_KEY" | base64 --decode > signingkey.jks
           test -s signingkey.jks
           chmod 600 signingkey.jks
 
+      # 7. Apply Kotlin formatting
       - name: Apply Kotlin formatting
         working-directory: extracted/MissAV-zh
         run: |
           chmod +x ./gradlew
           ./gradlew :src:all:missavzh:spotlessApply --no-daemon
 
+      # 8. Build signed release APK
       - name: Build signed release APK
         working-directory: extracted/MissAV-zh
         env:
@@ -60,13 +91,13 @@ jobs:
           KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          set -euo pipefail
           test -n "$ALIAS"
           test -n "$KEY_STORE_PASSWORD"
           test -n "$KEY_PASSWORD"
+
           ./gradlew :src:all:missavzh:assembleRelease --no-daemon --stacktrace
 
-      # NEW: Inspect APK manifest
+      # 9. NEW: Inspect actual APK manifest
       - name: Inspect APK manifest
         working-directory: extracted/MissAV-zh
         shell: bash
@@ -75,40 +106,49 @@ jobs:
 
           APK_DIR="src/all/missavzh/build/outputs/apk/release"
 
-          APK_FILE=$(find "$APK_DIR" -maxdepth 1 -type f -name '*.apk' | head -n 1)
+          APK_COUNT=$(find "$APK_DIR" -maxdepth 1 -type f -name '*.apk' | wc -l)
 
-          test -n "$APK_FILE"
-          test -s "$APK_FILE"
+          test "$APK_COUNT" -eq 1 || {
+            echo "Expected exactly one release APK"
+            exit 1
+          }
+
+          APK_FILE=$(find "$APK_DIR" -maxdepth 1 -type f -name '*.apk' | head -n 1)
 
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
 
-          if [ -z "$SDK_ROOT" ]; then
-            echo "ERROR: Android SDK not found"
+          test -n "$SDK_ROOT" || {
+            echo "Android SDK not found"
             exit 1
-          fi
+          }
 
           AAPT=$(find "$SDK_ROOT/build-tools" \
             -type f -name aapt | sort -V | tail -n 1)
 
-          if [ -z "$AAPT" ]; then
-            echo "ERROR: aapt not found"
+          test -n "$AAPT" || {
+            echo "aapt not found"
             exit 1
-          fi
+          }
 
-          echo "===================================="
+          echo "======================================"
           echo "APK MANIFEST INFORMATION"
-          echo "===================================="
+          echo "======================================"
 
-          "$AAPT" dump badging "$APK_FILE" \
-            | grep -E '^(package:|application-label:|uses-feature:|uses-implied-feature:|sdkVersion:|targetSdkVersion:)' \
-            || true
+          "$AAPT" dump badging "$APK_FILE"
 
           echo ""
-          echo "===================================="
-          echo "MANIFEST INSPECTION COMPLETED"
-          echo "===================================="
+          echo "======================================"
+          echo "APK MANIFEST XML TREE"
+          echo "======================================"
 
-      # Verify APK signature
+          "$AAPT" dump xmltree "$APK_FILE" AndroidManifest.xml
+
+          echo ""
+          echo "======================================"
+          echo "MANIFEST INSPECTION COMPLETED"
+          echo "======================================"
+
+      # 10. Verify APK signing certificate
       - name: Verify APK signing certificate
         id: signing
         working-directory: extracted/MissAV-zh
@@ -181,11 +221,10 @@ jobs:
             echo "Actual:   $ACTUAL_FINGERPRINT"
           fi
 
+      # 11. Stage APK and source metadata
       - name: Stage APK and source metadata
         id: stage
         run: |
-          set -euo pipefail
-
           BUILD_DIR="extracted/MissAV-zh/src/all/missavzh/build"
           APK_DIR="$BUILD_DIR/outputs/apk/release"
           INFO_FILE="$BUILD_DIR/keiyoushi-source-info.json"
@@ -208,6 +247,7 @@ jobs:
 
           echo "apk_path=$APK_FILE" >> "$GITHUB_OUTPUT"
 
+      # 12. Checkout extension repository branch
       - name: Checkout extension repository branch
         uses: actions/checkout@v4
         with:
@@ -216,6 +256,7 @@ jobs:
           token: ${{ secrets.REPO_TOKEN }}
           path: release-repo
 
+      # 13. Publish repository index and APK
       - name: Publish repository index and APK
         env:
           APK_BASE_URL: https://raw.githubusercontent.com/pigjustin/pigjustin/repo/apk
@@ -224,8 +265,6 @@ jobs:
           REPO_WEBSITE: https://github.com/pigjustin/pigjustin
           SIGNING_FINGERPRINT: 72f0b09eb0a5159462b511064878a60d961d4f9a28d76b10753a2abac4435eb3
         run: |
-          set -euo pipefail
-
           python -m pip install --disable-pip-version-check "protobuf>=7.35.1,<8"
 
           SCRIPT="$GITHUB_WORKSPACE/extracted/MissAV-zh/.github/scripts/publish-repo.py"
@@ -289,6 +328,7 @@ jobs:
             git push origin repo
           fi
 
+      # 14. Upload APK artifact
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
