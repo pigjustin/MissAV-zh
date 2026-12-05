@@ -125,10 +125,10 @@ jobs:
           import json, os
           data = {
               "name": os.environ["REPO_NAME"],
-              "badge_label": "P",
-              "signing_key": os.environ["SIGNING_FINGERPRINT"],
+              "badgeLabel": "P",
+              "signingKey": os.environ["SIGNING_FINGERPRINT"],
               "contact": {"website": os.environ["REPO_WEBSITE"]},
-              "extension_list": {"extensions": []},
+              "extensionList": {"extensions": []},
           }
           with open("release-repo/index.json", "w", encoding="utf-8") as f:
               json.dump(data, f, ensure_ascii=False, indent=2)
@@ -138,25 +138,9 @@ jobs:
           cd release-repo
           PYTHONPATH="$SCRIPTS_DIR" python "$SCRIPT" '[]' 'false'
 
-          python - <<'PY'
-          import json, os
-          repo = {
-              "index_v2": "https://raw.githubusercontent.com/pigjustin/pigjustin/repo/index.pb",
-              "meta": {
-                  "name": os.environ["REPO_NAME"],
-                  "shortName": "pigjustin",
-                  "website": os.environ["REPO_WEBSITE"],
-                  "signingKeyFingerprint": os.environ["SIGNING_FINGERPRINT"],
-              },
-          }
-          with open("repo.json", "w", encoding="utf-8") as f:
-              json.dump(repo, f, ensure_ascii=False, indent=2)
-              f.write("\n")
-          PY
-
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add index.json index.min.json index.pb index.html repo.json apk icon
+          git add index.json index.min.json index.pb index.html apk icon
           if git diff --cached --quiet; then
             echo "No repository changes to publish."
           else
