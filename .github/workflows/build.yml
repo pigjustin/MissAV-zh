@@ -1,4 +1,4 @@
-name: Build MissAV zh APK
+name: Build and Publish MissAV Zh APK
 
 on:
   workflow_dispatch:
@@ -7,51 +7,167 @@ permissions:
   contents: read
 
 jobs:
-  build:
+  build-and-publish:
     runs-on: ubuntu-latest
     timeout-minutes: 60
 
     steps:
-      # 1. 取得 GitHub 專案
-      - name: Checkout repository
+      - name: Checkout source repository
         uses: actions/checkout@v4
 
-      # 2. 解壓縮 MissAV-zh 原始碼
-      - name: Extract source project
+      - name: Extract MissAV-zh project
         run: |
           unzip -q MissAV-zh-GitHub-Actions.zip -d extracted
           test -f extracted/MissAV-zh/gradlew
           test -d extracted/MissAV-zh/src/all/missavzh
+          test -f extracted/MissAV-zh/.github/scripts/publish-repo.py
+          test -f extracted/MissAV-zh/.github/scripts/index_pb2.py
 
-      # 3. 設定 Java 21
       - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '21'
 
-      # 4. 設定 Gradle
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      # 5. 自動修正 Kotlin 程式碼格式
+      - name: Prepare stable signing key
+        working-directory: extracted/MissAV-zh
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+        run: |
+          test -n "$SIGNING_KEY" || { echo "Missing SIGNING_KEY secret"; exit 1; }
+          printf '%s' "$SIGNING_KEY" | base64 --decode > signingkey.jks
+          test -s signingkey.jks
+          chmod 600 signingkey.jks
+
       - name: Apply Kotlin formatting
         working-directory: extracted/MissAV-zh
         run: |
           chmod +x ./gradlew
           ./gradlew :src:all:missavzh:spotlessApply --no-daemon
 
-      # 6. 編譯 APK
-      - name: Build APK
+      - name: Build signed release APK
         working-directory: extracted/MissAV-zh
+        env:
+          ALIAS: ${{ secrets.ALIAS }}
+          KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
+          test -n "$ALIAS"
+          test -n "$KEY_STORE_PASSWORD"
+          test -n "$KEY_PASSWORD"
           ./gradlew :src:all:missavzh:assembleRelease --no-daemon --stacktrace
 
-      # 7. 上傳 APK
-      - name: Upload APK
+      - name: Stage APK and source metadata
+        id: stage
+        run: |
+          BUILD_DIR="extracted/MissAV-zh/src/all/missavzh/build"
+          APK_DIR="$BUILD_DIR/outputs/apk/release"
+          INFO_FILE="$BUILD_DIR/keiyoushi-source-info.json"
+          test -s "$INFO_FILE"
+          APK_COUNT=$(find "$APK_DIR" -maxdepth 1 -type f -name '*.apk' | wc -l)
+          test "$APK_COUNT" -eq 1 || { echo "Expected exactly one release APK, found $APK_COUNT"; find "$APK_DIR" -maxdepth 1 -type f -print; exit 1; }
+          APK_FILE=$(find "$APK_DIR" -maxdepth 1 -type f -name '*.apk' | head -n 1)
+          mkdir -p "$HOME/apk-artifacts/missavzh/outputs/apk/release"
+          cp "$INFO_FILE" "$HOME/apk-artifacts/missavzh/keiyoushi-source-info.json"
+          cp "$APK_FILE" "$HOME/apk-artifacts/missavzh/outputs/apk/release/"
+          echo "apk_path=$APK_FILE" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout extension repository branch
+        uses: actions/checkout@v4
+        with:
+          repository: pigjustin/pigjustin
+          ref: repo
+          token: ${{ secrets.REPO_TOKEN }}
+          path: release-repo
+
+      - name: Publish repository index and APK
+        env:
+          APK_BASE_URL: https://raw.githubusercontent.com/pigjustin/pigjustin/repo/apk
+          ICON_BASE_URL: https://raw.githubusercontent.com/pigjustin/pigjustin/repo/icon
+          REPO_NAME: pigjustin MissAV Extensions
+          REPO_WEBSITE: https://github.com/pigjustin/pigjustin
+          SIGNING_FINGERPRINT: 72f0b09eb0a5159462b511064878a60d961d4f9a28d76b10753a2abac4435eb3
+        run: |
+          python -m pip install --disable-pip-version-check "protobuf>=7.35.1,<8"
+
+          SCRIPT="$GITHUB_WORKSPACE/extracted/MissAV-zh/.github/scripts/publish-repo.py"
+          SCRIPTS_DIR="$GITHUB_WORKSPACE/extracted/MissAV-zh/.github/scripts"
+
+          # Adapt the upstream publisher to this personal repository and its stable signing key.
+          python - "$SCRIPT" <<'PY'
+          import os
+          import pathlib
+          import sys
+
+          path = pathlib.Path(sys.argv[1])
+          text = path.read_text(encoding="utf-8")
+          replacements = {
+              'APK_BASE_URL = "https://cdn.jsdelivr.net/gh/yuzono/anime-repo@repo/apk"': 'APK_BASE_URL = os.environ["APK_BASE_URL"]',
+              'ICON_BASE_URL = "https://cdn.jsdelivr.net/gh/yuzono/anime-repo@repo/icon"': 'ICON_BASE_URL = os.environ["ICON_BASE_URL"]',
+              'name="Yūzōnō",': 'name=os.environ["REPO_NAME"],',
+              'badgeLabel="Yū",': 'badgeLabel="P",',
+              'signingKey="cbec121aa82ebb02aaa73806992e0368a97d47b5451ed6524816d03084c45905",': 'signingKey=os.environ["SIGNING_FINGERPRINT"],',
+              'website="https://yuzono.github.io", discord="https://discord.gg/85MZhUX688"': 'website=os.environ["REPO_WEBSITE"]',
+          }
+          for old, new in replacements.items():
+              if old not in text:
+                  raise SystemExit(f"Expected upstream publisher text was not found: {old}")
+              text = text.replace(old, new)
+          path.write_text(text, encoding="utf-8")
+          PY
+
+          # Seed the first index for a new repository; later runs merge with it.
+          if [ ! -f release-repo/index.json ]; then
+            python - <<'PY'
+          import json, os
+          data = {
+              "name": os.environ["REPO_NAME"],
+              "badge_label": "P",
+              "signing_key": os.environ["SIGNING_FINGERPRINT"],
+              "contact": {"website": os.environ["REPO_WEBSITE"]},
+              "extension_list": {"extensions": []},
+          }
+          with open("release-repo/index.json", "w", encoding="utf-8") as f:
+              json.dump(data, f, ensure_ascii=False, indent=2)
+          PY
+          fi
+
+          cd release-repo
+          PYTHONPATH="$SCRIPTS_DIR" python "$SCRIPT" '[]' 'false'
+
+          python - <<'PY'
+          import json, os
+          repo = {
+              "index_v2": "https://raw.githubusercontent.com/pigjustin/pigjustin/repo/index.pb",
+              "meta": {
+                  "name": os.environ["REPO_NAME"],
+                  "shortName": "pigjustin",
+                  "website": os.environ["REPO_WEBSITE"],
+                  "signingKeyFingerprint": os.environ["SIGNING_FINGERPRINT"],
+              },
+          }
+          with open("repo.json", "w", encoding="utf-8") as f:
+              json.dump(repo, f, ensure_ascii=False, indent=2)
+              f.write("\n")
+          PY
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add index.json index.min.json index.pb index.html repo.json apk icon
+          if git diff --cached --quiet; then
+            echo "No repository changes to publish."
+          else
+            git commit -m "Publish MissAV Zh extension"
+            git push origin repo
+          fi
+
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: MissAV-zh-APK
-          path: extracted/MissAV-zh/src/all/missavzh/build/outputs/apk/release/*.apk
+          path: ${{ steps.stage.outputs.apk_path }}
           if-no-files-found: error
           retention-days: 14
