@@ -1,3 +1,4 @@
+
 name: Build and Publish MissAV Zh APK
 
 on:
@@ -60,19 +61,102 @@ jobs:
           test -n "$KEY_PASSWORD"
           ./gradlew :src:all:missavzh:assembleRelease --no-daemon --stacktrace
 
+      # NEW: Verify APK signature and print SHA-256 fingerprint
+      - name: Verify APK signing certificate
+        id: signing
+        working-directory: extracted/MissAV-zh
+        env:
+          EXPECTED_SIGNING_FINGERPRINT: 72f0b09eb0a5159462b511064878a60d961d4f9a28d76b10753a2abac4435eb3
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APK_DIR="src/all/missavzh/build/outputs/apk/release"
+
+          APK_COUNT=$(find "$APK_DIR" -maxdepth 1 -type f -name '*.apk' | wc -l)
+
+          if [ "$APK_COUNT" -ne 1 ]; then
+            echo "ERROR: Expected exactly one release APK"
+            exit 1
+          fi
+
+          APK_FILE=$(find "$APK_DIR" -maxdepth 1 -type f -name '*.apk' | head -n 1)
+
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+
+          if [ -z "$SDK_ROOT" ]; then
+            echo "ERROR: Android SDK not found"
+            exit 1
+          fi
+
+          APKSIGNER=$(find "$SDK_ROOT/build-tools" \
+            -type f -name apksigner | sort -V | tail -n 1)
+
+          if [ -z "$APKSIGNER" ]; then
+            echo "ERROR: apksigner not found"
+            exit 1
+          fi
+
+          echo "Verifying APK signature..."
+
+          SIGNATURE_INFO=$("$APKSIGNER" verify --print-certs "$APK_FILE")
+
+          printf '%s\n' "$SIGNATURE_INFO"
+
+          ACTUAL_FINGERPRINT=$(printf '%s\n' "$SIGNATURE_INFO" \
+            | sed -nE 's/.*SHA-256 digest: *([[:xdigit:]:]+).*/\1/ip' \
+            | head -n 1 \
+            | tr -d ':' \
+            | tr '[:upper:]' '[:lower:]')
+
+          EXPECTED=$(printf '%s' "$EXPECTED_SIGNING_FINGERPRINT" \
+            | tr -d ':' \
+            | tr '[:upper:]' '[:lower:]')
+
+          if ! [[ "$ACTUAL_FINGERPRINT" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "ERROR: Could not extract SHA-256 fingerprint"
+            exit 1
+          fi
+
+          echo ""
+          echo "===================================="
+          echo "APK SHA-256:"
+          echo "$ACTUAL_FINGERPRINT"
+          echo "===================================="
+
+          echo "actual_fingerprint=$ACTUAL_FINGERPRINT" >> "$GITHUB_OUTPUT"
+
+          if [ "$ACTUAL_FINGERPRINT" = "$EXPECTED" ]; then
+            echo "SUCCESS: APK fingerprint matches expected fingerprint."
+          else
+            echo "::warning::APK fingerprint does not match the configured repository fingerprint."
+            echo "Expected: $EXPECTED"
+            echo "Actual:   $ACTUAL_FINGERPRINT"
+          fi
+
       - name: Stage APK and source metadata
         id: stage
         run: |
           BUILD_DIR="extracted/MissAV-zh/src/all/missavzh/build"
           APK_DIR="$BUILD_DIR/outputs/apk/release"
           INFO_FILE="$BUILD_DIR/keiyoushi-source-info.json"
+
           test -s "$INFO_FILE"
+
           APK_COUNT=$(find "$APK_DIR" -maxdepth 1 -type f -name '*.apk' | wc -l)
-          test "$APK_COUNT" -eq 1 || { echo "Expected exactly one release APK, found $APK_COUNT"; find "$APK_DIR" -maxdepth 1 -type f -print; exit 1; }
+
+          test "$APK_COUNT" -eq 1 || {
+            echo "Expected exactly one release APK"
+            exit 1
+          }
+
           APK_FILE=$(find "$APK_DIR" -maxdepth 1 -type f -name '*.apk' | head -n 1)
+
           mkdir -p "$HOME/apk-artifacts/missavzh/outputs/apk/release"
+
           cp "$INFO_FILE" "$HOME/apk-artifacts/missavzh/keiyoushi-source-info.json"
           cp "$APK_FILE" "$HOME/apk-artifacts/missavzh/outputs/apk/release/"
+
           echo "apk_path=$APK_FILE" >> "$GITHUB_OUTPUT"
 
       - name: Checkout extension repository branch
@@ -96,7 +180,6 @@ jobs:
           SCRIPT="$GITHUB_WORKSPACE/extracted/MissAV-zh/.github/scripts/publish-repo.py"
           SCRIPTS_DIR="$GITHUB_WORKSPACE/extracted/MissAV-zh/.github/scripts"
 
-          # Adapt the upstream publisher to this personal repository and its stable signing key.
           python - "$SCRIPT" <<'PY'
           import os
           import pathlib
@@ -104,6 +187,7 @@ jobs:
 
           path = pathlib.Path(sys.argv[1])
           text = path.read_text(encoding="utf-8")
+
           replacements = {
               'APK_BASE_URL = "https://cdn.jsdelivr.net/gh/yuzono/anime-repo@repo/apk"': 'APK_BASE_URL = os.environ["APK_BASE_URL"]',
               'ICON_BASE_URL = "https://cdn.jsdelivr.net/gh/yuzono/anime-repo@repo/icon"': 'ICON_BASE_URL = os.environ["ICON_BASE_URL"]',
@@ -112,17 +196,19 @@ jobs:
               'signingKey="cbec121aa82ebb02aaa73806992e0368a97d47b5451ed6524816d03084c45905",': 'signingKey=os.environ["SIGNING_FINGERPRINT"],',
               'website="https://yuzono.github.io", discord="https://discord.gg/85MZhUX688"': 'website=os.environ["REPO_WEBSITE"]',
           }
+
           for old, new in replacements.items():
               if old not in text:
                   raise SystemExit(f"Expected upstream publisher text was not found: {old}")
               text = text.replace(old, new)
+
           path.write_text(text, encoding="utf-8")
           PY
 
-          # Seed the first index for a new repository; later runs merge with it.
           if [ ! -f release-repo/index.json ]; then
             python - <<'PY'
           import json, os
+
           data = {
               "name": os.environ["REPO_NAME"],
               "badgeLabel": "P",
@@ -130,17 +216,21 @@ jobs:
               "contact": {"website": os.environ["REPO_WEBSITE"]},
               "extensionList": {"extensions": []},
           }
+
           with open("release-repo/index.json", "w", encoding="utf-8") as f:
               json.dump(data, f, ensure_ascii=False, indent=2)
           PY
           fi
 
           cd release-repo
+
           PYTHONPATH="$SCRIPTS_DIR" python "$SCRIPT" '[]' 'false'
 
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
+
           git add index.json index.min.json index.pb index.html apk icon
+
           if git diff --cached --quiet; then
             echo "No repository changes to publish."
           else
