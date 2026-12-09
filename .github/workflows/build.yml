@@ -1,3 +1,4 @@
+
 name: Build and Publish MissAV Zh APK
 
 on:
@@ -12,72 +13,267 @@ jobs:
     timeout-minutes: 60
 
     steps:
+      # 1. 取得 GitHub 專案
       - name: Checkout source repository
         uses: actions/checkout@v4
 
-      - name: Extract and verify MissAV-zh project
+      # 2. 驗證並解壓縮擴充套件專案
+      - name: Extract MissAV-zh project
         shell: bash
         run: |
           set -euo pipefail
+
+          echo "=== Repository files ==="
+          pwd
+          ls -lah
+
           ZIP_FILE="MissAV-zh-GitHub-Actions.zip"
-          test -s "$ZIP_FILE" || { echo "::error::找不到根目錄的 $ZIP_FILE"; exit 1; }
+
+          if [ ! -f "$ZIP_FILE" ]; then
+            echo "::error::找不到 $ZIP_FILE，請確認 ZIP 已上傳到 Repository 根目錄。"
+            exit 1
+          fi
+
+          echo "=== ZIP integrity check ==="
           unzip -t "$ZIP_FILE"
+
           mkdir -p extracted
           unzip -oq "$ZIP_FILE" -d extracted
+
           PROJECT_DIR="extracted/MissAV-zh"
+
+          echo "=== Project structure ==="
+          ls -lah "$PROJECT_DIR"
+
           test -f "$PROJECT_DIR/gradlew"
           test -f "$PROJECT_DIR/settings.gradle.kts"
-          test -f "$PROJECT_DIR/src/all/missavzh/build.gradle.kts"
-          test -d "$PROJECT_DIR/src/all/missavzh/src"
+          test -d "$PROJECT_DIR/src/zh/missavzh"
+          test -f "$PROJECT_DIR/src/zh/missavzh/build.gradle.kts"
           test -d "$PROJECT_DIR/lib/m3u8server"
+          test -f "$PROJECT_DIR/.github/scripts/publish-repo.py"
+          test -f "$PROJECT_DIR/.github/scripts/index_pb2.py"
+
           echo "Project structure verification passed."
 
+      # 3. 安裝 JDK 21
       - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '21'
 
+      # 4. 設定 Gradle
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      # 5. 準備 APK 簽名金鑰
+      - name: Prepare stable signing key
+        working-directory: extracted/MissAV-zh
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          test -n "$SIGNING_KEY" || {
+            echo "::error::Missing SIGNING_KEY secret"
+            exit 1
+          }
+
+          printf '%s' "$SIGNING_KEY" | base64 --decode > signingkey.jks
+
+          test -s signingkey.jks
+          chmod 600 signingkey.jks
+
+      # 6. 格式化 Kotlin 程式碼
       - name: Apply Kotlin formatting
         working-directory: extracted/MissAV-zh
         shell: bash
         run: |
           set -euo pipefail
-          chmod +x ./gradlew
-          ./gradlew :lib:m3u8server:spotlessApply :src:all:missavzh:spotlessApply --no-daemon
 
-      - name: Build release APK
+          chmod +x ./gradlew
+
+          ./gradlew \
+            :lib:m3u8server:spotlessApply \
+            :src:zh:missavzh:spotlessApply \
+            --no-daemon
+
+      # 7. 編譯已簽名 APK
+      - name: Build signed release APK
         working-directory: extracted/MissAV-zh
+        env:
+          ALIAS: ${{ secrets.ALIAS }}
+          KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         shell: bash
         run: |
           set -euo pipefail
-          ./gradlew :src:all:missavzh:assembleRelease --no-daemon --stacktrace
 
-      - name: Verify and stage APK
+          test -n "$ALIAS"
+          test -n "$KEY_STORE_PASSWORD"
+          test -n "$KEY_PASSWORD"
+
+          ./gradlew \
+            :src:zh:missavzh:assembleRelease \
+            --no-daemon \
+            --stacktrace
+
+      # 8. 檢查及暫存 APK
+      - name: Stage APK and source metadata
         id: stage
         shell: bash
         run: |
           set -euo pipefail
-          APK_DIR="extracted/MissAV-zh/src/all/missavzh/build/outputs/apk/release"
+
+          BUILD_DIR="extracted/MissAV-zh/src/zh/missavzh/build"
+          APK_DIR="$BUILD_DIR/outputs/apk/release"
+          INFO_FILE="$BUILD_DIR/keiyoushi-source-info.json"
+
+          test -s "$INFO_FILE"
           test -d "$APK_DIR"
+
           APK_COUNT=$(find "$APK_DIR" -maxdepth 1 -type f -name '*.apk' | wc -l)
+
           if [ "$APK_COUNT" -ne 1 ]; then
-            echo "::error::預期 1 個 APK，實際找到 $APK_COUNT 個"
-            find "$APK_DIR" -maxdepth 1 -type f -print || true
+            echo "::error::Expected exactly one release APK, found $APK_COUNT"
+            find "$APK_DIR" -maxdepth 1 -type f -print
             exit 1
           fi
-          APK_FILE=$(find "$APK_DIR" -maxdepth 1 -type f -name '*.apk' | head -n 1)
-          test -s "$APK_FILE"
-          echo "apk_path=$APK_FILE" >> "$GITHUB_OUTPUT"
-          sha256sum "$APK_FILE"
 
+          APK_FILE=$(find "$APK_DIR" -maxdepth 1 -type f -name '*.apk' | head -n 1)
+
+          mkdir -p "$HOME/apk-artifacts/missavzh/outputs/apk/release"
+
+          cp "$INFO_FILE" "$HOME/apk-artifacts/missavzh/keiyoushi-source-info.json"
+          cp "$APK_FILE" "$HOME/apk-artifacts/missavzh/outputs/apk/release/"
+
+          echo "apk_path=$APK_FILE" >> "$GITHUB_OUTPUT"
+
+          echo "APK staging completed: $APK_FILE"
+
+      # 9. 取得個人擴充套件 Repository
+      - name: Checkout extension repository branch
+        uses: actions/checkout@v4
+        with:
+          repository: pigjustin/pigjustin
+          ref: repo
+          token: ${{ secrets.REPO_TOKEN }}
+          path: release-repo
+
+      # 10. 發布 APK 與擴充套件索引
+      - name: Publish repository index and APK
+        env:
+          APK_BASE_URL: https://raw.githubusercontent.com/pigjustin/pigjustin/repo/apk
+          ICON_BASE_URL: https://raw.githubusercontent.com/pigjustin/pigjustin/repo/icon
+          REPO_NAME: pigjustin MissAV Extensions
+          REPO_WEBSITE: https://github.com/pigjustin/pigjustin
+          SIGNING_FINGERPRINT: 72f0b09eb0a5159462b511064878a60d961d4f9a28d76b10753a2abac4435eb3
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python -m pip install --disable-pip-version-check "protobuf>=7.35.1,<8"
+
+          SCRIPT="$GITHUB_WORKSPACE/extracted/MissAV-zh/.github/scripts/publish-repo.py"
+          SCRIPTS_DIR="$GITHUB_WORKSPACE/extracted/MissAV-zh/.github/scripts"
+
+          test -f "$SCRIPT"
+          test -f "$SCRIPTS_DIR/index_pb2.py"
+
+          # 調整上游發布程式的 Repository 資訊
+          python - "$SCRIPT" <<'PY'
+          import os
+          import pathlib
+          import sys
+
+          path = pathlib.Path(sys.argv[1])
+          text = path.read_text(encoding="utf-8")
+
+          replacements = {
+              'APK_BASE_URL = "https://cdn.jsdelivr.net/gh/yuzono/anime-repo@repo/apk"': 'APK_BASE_URL = os.environ["APK_BASE_URL"]',
+              'ICON_BASE_URL = "https://cdn.jsdelivr.net/gh/yuzono/anime-repo@repo/icon"': 'ICON_BASE_URL = os.environ["ICON_BASE_URL"]',
+              'name="Yūzōnō",': 'name=os.environ["REPO_NAME"],',
+              'badgeLabel="Yū",': 'badgeLabel="P",',
+              'signingKey="cbec121aa82ebb02aaa73806992e0368a97d47b5451ed6524816d03084c45905",': 'signingKey=os.environ["SIGNING_FINGERPRINT"],',
+              'website="https://yuzono.github.io", discord="https://discord.gg/85MZhUX688"': 'website=os.environ["REPO_WEBSITE"]',
+          }
+
+          for old, new in replacements.items():
+              if old not in text:
+                  raise SystemExit(
+                      f"Expected upstream publisher text was not found: {old}"
+                  )
+              text = text.replace(old, new)
+
+          path.write_text(text, encoding="utf-8")
+          PY
+
+          # 首次發布時建立索引
+          if [ ! -f release-repo/index.json ]; then
+            python - <<'PY'
+          import json
+          import os
+
+          data = {
+              "name": os.environ["REPO_NAME"],
+              "badge_label": "P",
+              "signing_key": os.environ["SIGNING_FINGERPRINT"],
+              "contact": {
+                  "website": os.environ["REPO_WEBSITE"]
+              },
+              "extension_list": {
+                  "extensions": []
+              },
+          }
+
+          with open("release-repo/index.json", "w", encoding="utf-8") as f:
+              json.dump(data, f, ensure_ascii=False, indent=2)
+          PY
+          fi
+
+          cd release-repo
+
+          PYTHONPATH="$SCRIPTS_DIR" python "$SCRIPT" '[]' 'false'
+
+          # 建立 Repository 中繼資料
+          python - <<'PY'
+          import json
+          import os
+
+          repo = {
+              "index_v2": "https://raw.githubusercontent.com/pigjustin/pigjustin/repo/index.pb",
+              "meta": {
+                  "name": os.environ["REPO_NAME"],
+                  "shortName": "pigjustin",
+                  "website": os.environ["REPO_WEBSITE"],
+                  "signingKeyFingerprint": os.environ["SIGNING_FINGERPRINT"],
+              },
+          }
+
+          with open("repo.json", "w", encoding="utf-8") as f:
+              json.dump(repo, f, ensure_ascii=False, indent=2)
+              f.write("\n")
+          PY
+
+          # Git 提交及發布
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          git add index.json index.min.json index.pb index.html repo.json apk icon
+
+          if git diff --cached --quiet; then
+            echo "No repository changes to publish."
+          else
+            git commit -m "Publish MissAV Zh extension"
+            git push origin repo
+          fi
+
+      # 11. 上傳 APK Artifact
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: MissAV-zh-v14.37-APK
+          name: MissAV-zh-APK
           path: ${{ steps.stage.outputs.apk_path }}
           if-no-files-found: error
           retention-days: 14
